@@ -15,7 +15,7 @@ sh sal.sh
 ```
 
 ## How does SAL work?
-The installer consists of five simple TUI steps which configure your Arch/Artix Linux installation. Every instance receives 15 GB of swap space by default, with a choice of F2FS, XFS, BTRFS or EXT4 for the filesystem and KDE, XFCE, MATE, Cinnamon or GNOME as the desktop environment. Repository mirrors are automatically ranked before package installation to select the fastest available mirrors and speed up the installation process. Full filesystem encryption is available as an option also.
+The installer consists of five simple TUI steps which configure your Arch/Artix Linux installation. Every instance receives 15 GB of swap space by default, with a choice of F2FS, XFS, BTRFS or EXT4 for the filesystem and KDE, XFCE, MATE, Cinnamon, GNOME or None (barebones, no GUI packages) as the desktop environment. Repository mirrors are automatically ranked before package installation to select the fastest available mirrors and speed up the installation process. Full filesystem encryption is available as an option also.
 
 > [!IMPORTANT]
 > Some packages are installed from [ALHP's](https://wiki.archlinux.org/title/Unofficial_user_repositories#ALHP) x86-64-v3 and x86-64-v4 repositories. This script automatically detects your CPU’s microarchitecture and configures the appropriate repositories. **If your CPU does not support x86-64-v3, packages will instead be installed from default repositories.**

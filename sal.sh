@@ -23,7 +23,8 @@ BIOS_BOOT_SIZE="1M"
 BOOT_SIZE="1024M"
 SWAP_SIZE="15G"                  
 USER_GROUPS="wheel,audio,video,input,storage,optical,lp,scanner,network,users,kvm,render"
-EXTRA_PACKAGES=(pipewire pipewire-pulse pipewire-alsa wireplumber librewolf)
+EXTRA_PACKAGES=(pipewire pipewire-pulse pipewire-alsa wireplumber)
+GUI_PACKAGES=(librewolf)         # skipped when the "None" desktop choice is selected
 LOG="/var/tmp/sal-install.log"
 
 # Package install persistence (see "PERSISTENT PACKAGE INSTALLATION" below).
@@ -574,6 +575,7 @@ de_packages() {
     xfce)     printf '%s' "xfce4 xfce4-goodies lightdm lightdm-gtk-greeter network-manager-applet" ;;
     mate)     printf '%s' "mate mate-extra lightdm lightdm-gtk-greeter network-manager-applet" ;;
     cinnamon) printf '%s' "cinnamon lightdm lightdm-gtk-greeter network-manager-applet" ;;
+    none)     printf '%s' "" ;;
   esac
 }
 
@@ -582,6 +584,7 @@ de_display_manager() {
     kde)                 printf '%s' "sddm" ;;
     gnome)                printf '%s' "gdm" ;;
     xfce|mate|cinnamon)  printf '%s' "lightdm" ;;
+    none)                printf '%s' "" ;;
   esac
 }
 
@@ -592,6 +595,7 @@ de_label() {
     xfce)     printf '%s' "XFCE" ;;
     mate)     printf '%s' "MATE" ;;
     cinnamon) printf '%s' "Cinnamon" ;;
+    none)     printf '%s' "None (barebones, no GUI)" ;;
   esac
 }
 
@@ -754,8 +758,9 @@ select_filesystem() {
 
 select_de() {
   ask --backtitle "$BACKTITLE" --title "Desktop Environment (4/5)" --default-item "kde" \
-    --menu "Choose a desktop environment:" 15 60 5 \
+    --menu "Choose a desktop environment:" 16 60 6 \
     kde "KDE Plasma" gnome "GNOME" xfce "XFCE" mate "MATE" cinnamon "Cinnamon" \
+    none "None (barebones, no GUI)" \
     || die "Installation cancelled."
   DE_CHOICE=$(<"$WORKDIR/ans")
 }
@@ -1433,7 +1438,10 @@ do_bootstrap() {
   local optional_packages=(base-devel tzdata sudo networkmanager)
   [ -n "$nm_svc_pkg" ] && optional_packages+=("$nm_svc_pkg")
   [ -n "$dbus_svc_pkg" ] && optional_packages+=("$dbus_svc_pkg")
-  optional_packages+=(xorg-server xorg-xinit xterm ttf-dejavu)
+  if [ "$DE_CHOICE" != "none" ]; then
+    optional_packages+=(xorg-server xorg-xinit xterm ttf-dejavu)
+    optional_packages+=("${GUI_PACKAGES[@]}")
+  fi
   optional_packages+=("${EXTRA_PACKAGES[@]}")
   optional_packages+=($(gpu_packages))
   optional_packages+=($(de_packages "$DE_CHOICE"))
@@ -1546,6 +1554,7 @@ else
     printf 'keymap="%s"\n' "$KEYMAP" > /etc/conf.d/keymaps
 fi
 
+if [ "$DE_CHOICE" != "none" ]; then
 echo "Configuring X11 keyboard layout..."
 XKB_LAYOUT="${KEYMAP%%-*}"
 mkdir -p /etc/X11/xorg.conf.d
@@ -1556,6 +1565,7 @@ Section "InputClass"
         Option "XkbLayout" "${XKB_LAYOUT}"
 EndSection
 XKB_EOF
+fi
 
 echo "Configuring hostname..."
 echo "$NEW_HOSTNAME" > /etc/hostname
@@ -1786,6 +1796,7 @@ case "$DE_CHOICE" in
     kde)                 enable_service_persist sddm ;;
     gnome)               enable_service_persist gdm ;;
     xfce|mate|cinnamon)  enable_service_persist lightdm ;;
+    none)                echo "No desktop selected; no display manager to enable." ;;
 esac
 
 if [ "$DE_CHOICE" = "kde" ]; then
