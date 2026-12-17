@@ -609,7 +609,8 @@ de_packages() {
   case "$1" in
     kde)      printf '%s' "plasma-meta sddm sddm-kcm dolphin konsole plasma-nm gwenview ffmpegthumbs" ;;
     gnome)    printf '%s' "gnome gnome-tweaks gdm" ;;
-    xfce)     printf '%s' "xfce4 xfce4-goodies lightdm lightdm-gtk-greeter network-manager-applet" ;;
+    # thunar only optdepends on gvfs (udisks2 comes with it): without them XFCE cannot see or mount drives
+    xfce)     printf '%s' "xfce4 xfce4-goodies gvfs udisks2 polkit-gnome lightdm lightdm-gtk-greeter network-manager-applet" ;;
     mate)     printf '%s' "mate mate-extra lightdm lightdm-gtk-greeter network-manager-applet" ;;
     cinnamon) printf '%s' "cinnamon lightdm lightdm-gtk-greeter network-manager-applet" ;;
     none)     printf '%s' "" ;;
