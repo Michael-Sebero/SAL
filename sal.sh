@@ -1553,6 +1553,7 @@ LOCALE="@@LOCALE@@"
 KEYMAP="@@KEYMAP@@"
 DISK="@@DISK@@"
 DE_CHOICE="@@DE_CHOICE@@"
+GPU_VENDOR="@@GPU_VENDOR@@"
 ENCRYPT="@@ENCRYPT@@"
 LUKS_UUID="@@LUKS_UUID@@"
 SWAP_PARTUUID="@@SWAP_PARTUUID@@"
@@ -1734,6 +1735,45 @@ HOOK_EOF
     fi
 fi
 
+# NVIDIA: load the driver from the initramfs. Otherwise the kms hook puts nouveau in the initramfs, where it
+# can claim the card before the NVIDIA module does, and on runit/OpenRC/s6/dinit the display manager starts
+# a second or two into boot, often before nvidia_drm has loaded. Either way X finds no screen and LightDM/SDDM
+# gives up after a few tries, leaving only a console. A module that isn't there would make mkinitcpio fail,
+# so this is only done once the DKMS build is confirmed for every installed kernel.
+if [ "$GPU_VENDOR" = "nvidia" ]; then
+    echo "Setting up the NVIDIA driver to load early..."
+    nv_kernels=0 nv_ok=1
+    for kdir in /usr/lib/modules/*/; do
+        [ -f "${kdir}pkgbase" ] || continue
+        kver=$(basename "$kdir")
+        nv_kernels=$((nv_kernels + 1))
+        if ! find "$kdir" -name 'nvidia_drm.ko*' -print -quit | grep -q .; then
+            echo "The NVIDIA module isn't built for $kver; building it with DKMS..."
+            command -v dkms >/dev/null 2>&1 && dkms autoinstall -k "$kver"
+            if ! find "$kdir" -name 'nvidia_drm.ko*' -print -quit | grep -q .; then
+                echo "WARNING: the NVIDIA kernel module could not be built for $kver." >&2
+                nv_ok=0
+            fi
+        fi
+    done
+    if [ "$nv_kernels" -gt 0 ] && [ "$nv_ok" -eq 1 ]; then
+        sed -i -E '/^HOOKS=/ { :a; s/([( ])kms([ )])/\1\2/; ta; s/  +/ /g; s/\( /(/; s/ \)/)/ }' /etc/mkinitcpio.conf
+        if ! grep -qE '^MODULES=\([^)]*\bnvidia_drm\b' /etc/mkinitcpio.conf; then
+            if grep -q '^MODULES=(' /etc/mkinitcpio.conf; then
+                sed -i -E '/^MODULES=/ { s/\)/ nvidia nvidia_modeset nvidia_uvm nvidia_drm)/; s/\( /(/ }' /etc/mkinitcpio.conf
+            else
+                echo 'MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)' >> /etc/mkinitcpio.conf
+            fi
+        fi
+        mkdir -p /etc/modprobe.d
+        printf 'blacklist nouveau\noptions nvidia_drm modeset=1\n' > /etc/modprobe.d/sal-nvidia.conf
+        echo "NVIDIA modules will load from the initramfs; nouveau is blacklisted."
+    else
+        echo "WARNING: the NVIDIA driver isn't usable yet, so the display manager will likely not start." >&2
+        echo "         After booting, install linux-headers, run 'dkms autoinstall', then 'mkinitcpio -P'." >&2
+    fi
+fi
+
 echo "Regenerating initramfs..."
 mkinitcpio -P || { echo "mkinitcpio failed -- aborting configuration." >&2; exit 1; }
 
@@ -1911,6 +1951,7 @@ CHROOT_SCRIPT_EOF
     -e "s#@@KEYMAP@@#${KEYMAP}#g" \
     -e "s#@@DISK@@#${DISK}#g" \
     -e "s#@@DE_CHOICE@@#${DE_CHOICE}#g" \
+    -e "s#@@GPU_VENDOR@@#${GPU_VENDOR}#g" \
     -e "s#@@ENCRYPT@@#${ENCRYPT}#g" \
     -e "s#@@LUKS_UUID@@#${LUKS_UUID}#g" \
     -e "s#@@SWAP_PARTUUID@@#${SWAP_PARTUUID}#g" \
