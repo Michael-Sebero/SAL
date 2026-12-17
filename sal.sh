@@ -55,7 +55,7 @@ WORKDIR=""
 BOOT_MODE=""
 INIT_SYSTEM="" DISTRO="" DISTRO_LABEL="" STRAP_CMD="" CHROOT_CMD="" BOOTLOADER_ID="" INIT_BASE_PKGS=""
 DISK="" BIOS_BOOT_PART="" BOOT_PART="" SWAP_PART="" ROOT_PART="" SWAP_PARTUUID=""
-GPU_VENDOR="unknown" NVIDIA_TIER="" DE_CHOICE="" FS_CHOICE=""
+GPU_KINDS="" DISPLAY_GPU="unknown" NVIDIA_ROLE="none" NVIDIA_TIER="" DE_CHOICE="" FS_CHOICE=""
 NEW_HOSTNAME="" NEW_USER="" USER_PASS="" ROOT_PASS=""
 ENCRYPT="no" LUKS_UUID="" LUKS_PASS=""
 TIMEZONE="" LOCALE="" KEYMAP=""
@@ -407,19 +407,48 @@ detect_boot_mode() {
   fi
 }
 
+# Every display controller counts, not just the first: a PC can drive its monitor from one card (an old
+# Radeon with an analog output for a CRT, say) and use another (an NVIDIA card) for rendering. Cards are
+# told apart by PCI vendor ID, since matching names is unreliable ("ati" is in "Intel Corporation").
+#   GPU_KINDS    every kind present: nvidia, amd (amdgpu), radeon (older AMD on the radeon driver), intel
+#   DISPLAY_GPU  the kind the firmware booted on, i.e. the one the screen is plugged into
+#   NVIDIA_ROLE  none, display (NVIDIA drives the screen) or offload (another card does; NVIDIA renders)
 detect_gpu() {
-  local pci; pci=$(lspci -nnk 2>/dev/null | grep -iE 'vga|3d|display' || true)
-  if grep -qi 'nvidia' <<<"$pci"; then
-    GPU_VENDOR="nvidia"
-    if grep -qiE 'rtx|gtx *16[0-9][0-9]' <<<"$pci"; then
-      NVIDIA_TIER="rtx"
-    else
-      NVIDIA_TIER="legacy"
-    fi
-  elif grep -qiE 'amd|ati|advanced micro devices|radeon' <<<"$pci"; then GPU_VENDOR="amd"
-  elif grep -qi 'intel' <<<"$pci"; then GPU_VENDOR="intel"
-  else GPU_VENDOR="unknown"
-  fi
+  local d class kind drv boot first="" display=""
+  GPU_KINDS=""
+  for d in /sys/bus/pci/devices/*; do
+    class=$(cat "$d/class" 2>/dev/null) || continue
+    case "$class" in 0x03*) ;; *) continue ;; esac
+    case "$(cat "$d/vendor" 2>/dev/null)" in
+      0x10de) kind="nvidia" ;;
+      0x1002)
+        # The live kernel has already picked the right driver: radeon for pre-GCN (and by default SI/CIK)
+        # cards, amdgpu for the rest. Those need different userspace drivers.
+        drv=$(readlink "$d/driver" 2>/dev/null); drv=${drv##*/}
+        if [ "$drv" = "radeon" ]; then kind="radeon"; else kind="amd"; fi
+        ;;
+      0x8086) kind="intel" ;;
+      *)      kind="other" ;;
+    esac
+    case " $GPU_KINDS " in *" $kind "*) ;; *) GPU_KINDS="${GPU_KINDS:+$GPU_KINDS }$kind" ;; esac
+    [ -n "$first" ] || first="$kind"
+    boot=$(cat "$d/boot_vga" 2>/dev/null)
+    [ "$boot" = "1" ] && [ -z "$display" ] && display="$kind"
+  done
+  DISPLAY_GPU="${display:-${first:-unknown}}"
+
+  NVIDIA_ROLE="none" NVIDIA_TIER=""
+  case " $GPU_KINDS " in
+    *" nvidia "*)
+      if [ "$DISPLAY_GPU" = "nvidia" ]; then NVIDIA_ROLE="display"; else NVIDIA_ROLE="offload"; fi
+      if lspci -nn -d 10de: 2>/dev/null | grep -iE 'vga|3d|display' | grep -qiE 'rtx|gtx *16[0-9][0-9]'; then
+        NVIDIA_TIER="rtx"
+      else
+        NVIDIA_TIER="legacy"
+      fi
+      ;;
+  esac
+  echo "Detected GPUs: ${GPU_KINDS:-none}; screen on: $DISPLAY_GPU; NVIDIA: $NVIDIA_ROLE${NVIDIA_TIER:+ ($NVIDIA_TIER)}" >>"$LOG" 2>&1
 }
 
 detect_system_settings() {
@@ -546,17 +575,25 @@ init_svc_pkg() { printf '%s-%s' "$1" "$INIT_SYSTEM"; }
 
 ### DESKTOP ENVIRONMENT PACKAGE SETS (pacman, Arch/Artix only) ###
 gpu_packages() {
-  case "$GPU_VENDOR" in
-    amd)   printf '%s' "mesa vulkan-radeon vulkan-icd-loader" ;;
-    intel) printf '%s' "mesa vulkan-intel vulkan-icd-loader" ;;
-    nvidia)
-      case "$NVIDIA_TIER" in
-        legacy) printf '%s' "linux-headers nvidia-580xx-dkms" ;;
-        *)      printf '%s' "linux-headers nvidia-open-dkms" ;;
-      esac
-      ;;
-    *)     printf '%s' "mesa" ;;
-  esac
+  local kind pkgs="mesa"
+  for kind in $GPU_KINDS; do
+    case "$kind" in
+      amd)    pkgs+=" vulkan-radeon vulkan-icd-loader" ;;
+      # The radeon X driver: modesetting's OpenGL-based 2D path (glamor) on these old cards can leave X
+      # running with a black screen or lock the card up.
+      radeon) pkgs+=" xf86-video-ati" ;;
+      intel)  pkgs+=" vulkan-intel vulkan-icd-loader" ;;
+      nvidia)
+        case "$NVIDIA_TIER" in
+          legacy) pkgs+=" linux-headers nvidia-580xx-dkms" ;;
+          *)      pkgs+=" linux-headers nvidia-open-dkms" ;;
+        esac
+        ;;
+    esac
+  done
+  # prime-run: starts a program on the NVIDIA card while another card drives the screen.
+  [ "$NVIDIA_ROLE" = "offload" ] && pkgs+=" nvidia-prime"
+  printf '%s' "$pkgs"
 }
 
 fs_packages() {
@@ -1553,7 +1590,7 @@ LOCALE="@@LOCALE@@"
 KEYMAP="@@KEYMAP@@"
 DISK="@@DISK@@"
 DE_CHOICE="@@DE_CHOICE@@"
-GPU_VENDOR="@@GPU_VENDOR@@"
+NVIDIA_ROLE="@@NVIDIA_ROLE@@"
 ENCRYPT="@@ENCRYPT@@"
 LUKS_UUID="@@LUKS_UUID@@"
 SWAP_PARTUUID="@@SWAP_PARTUUID@@"
@@ -1735,13 +1772,17 @@ HOOK_EOF
     fi
 fi
 
-# NVIDIA: load the driver from the initramfs. Otherwise the kms hook puts nouveau in the initramfs, where it
-# can claim the card before the NVIDIA module does, and on runit/OpenRC/s6/dinit the display manager starts
-# a second or two into boot, often before nvidia_drm has loaded. Either way X finds no screen and LightDM/SDDM
-# gives up after a few tries, leaving only a console. A module that isn't there would make mkinitcpio fail,
-# so this is only done once the DKMS build is confirmed for every installed kernel.
-if [ "$GPU_VENDOR" = "nvidia" ]; then
-    echo "Setting up the NVIDIA driver to load early..."
+# NVIDIA, driving the screen: load the driver from the initramfs. Otherwise the kms hook puts nouveau in the
+# initramfs, where it can claim the card before the NVIDIA module does, and on runit/OpenRC/s6/dinit the
+# display manager starts a second or two into boot, often before nvidia_drm has loaded. Either way X finds no
+# screen and LightDM/SDDM gives up. A module that isn't there would make mkinitcpio fail, so this is only done
+# once the DKMS build is confirmed for every installed kernel.
+# NVIDIA, rendering only (another card drives the screen): that card's driver must still come up early through
+# the kms hook, so the initramfs is left alone, and the NVIDIA driver is kept off the console (fbdev=0) so the
+# text console stays on the screen the monitor is plugged into. X then runs on the other card and offers the
+# NVIDIA card for PRIME render offload (prime-run).
+if [ "$NVIDIA_ROLE" != "none" ]; then
+    echo "Checking the NVIDIA driver ($NVIDIA_ROLE GPU)..."
     nv_kernels=0 nv_ok=1
     for kdir in /usr/lib/modules/*/; do
         [ -f "${kdir}pkgbase" ] || continue
@@ -1756,7 +1797,12 @@ if [ "$GPU_VENDOR" = "nvidia" ]; then
             fi
         fi
     done
-    if [ "$nv_kernels" -gt 0 ] && [ "$nv_ok" -eq 1 ]; then
+    mkdir -p /etc/modprobe.d
+    if [ "$NVIDIA_ROLE" = "offload" ]; then
+        printf 'blacklist nouveau\noptions nvidia_drm modeset=1 fbdev=0\n' > /etc/modprobe.d/sal-nvidia.conf
+        echo "NVIDIA set up for render offload; the screen stays on the other GPU."
+        [ "$nv_ok" -eq 1 ] || echo "WARNING: prime-run won't work until the NVIDIA module builds ('dkms autoinstall')." >&2
+    elif [ "$nv_kernels" -gt 0 ] && [ "$nv_ok" -eq 1 ]; then
         sed -i -E '/^HOOKS=/ { :a; s/([( ])kms([ )])/\1\2/; ta; s/  +/ /g; s/\( /(/; s/ \)/)/ }' /etc/mkinitcpio.conf
         if ! grep -qE '^MODULES=\([^)]*\bnvidia_drm\b' /etc/mkinitcpio.conf; then
             if grep -q '^MODULES=(' /etc/mkinitcpio.conf; then
@@ -1765,7 +1811,6 @@ if [ "$GPU_VENDOR" = "nvidia" ]; then
                 echo 'MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)' >> /etc/mkinitcpio.conf
             fi
         fi
-        mkdir -p /etc/modprobe.d
         printf 'blacklist nouveau\noptions nvidia_drm modeset=1\n' > /etc/modprobe.d/sal-nvidia.conf
         echo "NVIDIA modules will load from the initramfs; nouveau is blacklisted."
     else
@@ -1951,7 +1996,7 @@ CHROOT_SCRIPT_EOF
     -e "s#@@KEYMAP@@#${KEYMAP}#g" \
     -e "s#@@DISK@@#${DISK}#g" \
     -e "s#@@DE_CHOICE@@#${DE_CHOICE}#g" \
-    -e "s#@@GPU_VENDOR@@#${GPU_VENDOR}#g" \
+    -e "s#@@NVIDIA_ROLE@@#${NVIDIA_ROLE}#g" \
     -e "s#@@ENCRYPT@@#${ENCRYPT}#g" \
     -e "s#@@LUKS_UUID@@#${LUKS_UUID}#g" \
     -e "s#@@SWAP_PARTUUID@@#${SWAP_PARTUUID}#g" \
