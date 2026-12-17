@@ -1375,6 +1375,40 @@ install_group() {
   return 0
 }
 
+# Prints the targets with every package group (xfce4, gnome, mate, ...) replaced by its members, one per
+# line. "pacman -S <group>" gathers members from every enabled repository, so a third-party repository that
+# puts a lookalike in the same group makes the whole transaction unresolvable: Chaotic-AUR's
+# xfce4-panel-compiz is in the xfce4 group and conflicts with xfce4-panel, so every XFCE install failed and
+# the fallback then skipped the entire xfce4 group. A simulated (-p) install doesn't check conflicts, so
+# pick_working_sources can't catch it. Members are therefore taken from the distribution's own repositories
+# whenever those have the group. Listing members one by one also means a single broken member no longer
+# takes the whole group down with it in the one-at-a-time fallback.
+THIRD_PARTY_REPOS_RE='^chaotic-aur$'
+expand_groups() {
+  local pkg repo name
+  local -a own third
+  for pkg in "$@"; do
+    if pacman -Si "$pkg" >/dev/null 2>&1 || ! pacman -Sg "$pkg" 2>/dev/null | grep -q .; then
+      printf '%s\n' "$pkg"
+      continue
+    fi
+    own=() third=()
+    # -dd: the group's members only, not their dependencies.
+    while IFS=/ read -r repo name; do
+      [ -n "$name" ] || continue
+      if [[ "$repo" =~ $THIRD_PARTY_REPOS_RE ]]; then third+=("$name"); else own+=("$name"); fi
+    done < <(pacman -Sp -dd --noconfirm --print-format '%r/%n' "$pkg" </dev/null 2>/dev/null)
+    if [ "${#own[@]}" -gt 0 ]; then
+      [ "${#third[@]}" -gt 0 ] && echo "Group $pkg: leaving out ${third[*]} (third-party copies of the group's packages)." >&2
+      printf '%s\n' "${own[@]}"
+    elif [ "${#third[@]}" -gt 0 ]; then
+      printf '%s\n' "${third[@]}"
+    else
+      printf '%s\n' "$pkg"
+    fi
+  done | awk '!seen[$0]++'
+}
+
 # True if pacman can install the given targets into an empty root from the current sync databases.
 # Only simulated (-p), against a scratch root and database copy, so nothing on the live system changes.
 RESOLVE_DIR=""
@@ -1463,6 +1497,7 @@ do_bootstrap() {
       FAILED_PACKAGES+=("$pkg")
     fi
   done
+  mapfile -t available_packages < <(expand_groups "${available_packages[@]}")
   mapfile -t optional_packages < <(pick_working_sources "${available_packages[@]}")
 
   echo "Running $STRAP_CMD ($DISTRO_LABEL base system + $INIT_SYSTEM + kernel + bootloader + $(de_label "$DE_CHOICE"))..."
@@ -1556,13 +1591,36 @@ fi
 
 if [ "$DE_CHOICE" != "none" ]; then
 echo "Configuring X11 keyboard layout..."
-XKB_LAYOUT="${KEYMAP%%-*}"
+# Console keymap names aren't always X layout names, and a layout X doesn't know makes Xorg fail to start
+# ("Failed to activate virtual core keyboard"), which takes the display manager down with it.
+XKB_VARIANT=""
+case "$KEYMAP" in
+    uk*)              XKB_LAYOUT="gb" ;;
+    sv-*|se-*)        XKB_LAYOUT="se" ;;
+    cf)               XKB_LAYOUT="ca" ;;
+    slovene)          XKB_LAYOUT="si" ;;
+    sg*|fr_CH*|de_CH*) XKB_LAYOUT="ch" ;;
+    jp*)              XKB_LAYOUT="jp" ;;
+    la-latin1)        XKB_LAYOUT="latam" ;;
+    dvorak*)          XKB_LAYOUT="us"; XKB_VARIANT="dvorak" ;;
+    colemak*)         XKB_LAYOUT="us"; XKB_VARIANT="colemak" ;;
+    *)                XKB_LAYOUT="${KEYMAP%%-*}" ;;
+esac
+XKB_RULES=/usr/share/X11/xkb/rules/base.lst
+if [ -r "$XKB_RULES" ] \
+   && ! awk '/^! layout/ { f = 1; next } /^!/ { f = 0 } f { print $1 }' "$XKB_RULES" | grep -qxF "$XKB_LAYOUT"; then
+    echo "X has no '$XKB_LAYOUT' keyboard layout (from console keymap '$KEYMAP'); using 'us' for X instead." >&2
+    XKB_LAYOUT="us" XKB_VARIANT=""
+fi
+XKB_VARIANT_LINE=""
+[ -n "$XKB_VARIANT" ] && XKB_VARIANT_LINE="        Option \"XkbVariant\" \"${XKB_VARIANT}\""
 mkdir -p /etc/X11/xorg.conf.d
 cat > /etc/X11/xorg.conf.d/00-keyboard.conf <<XKB_EOF
 Section "InputClass"
         Identifier "system-keyboard"
         MatchIsKeyboard "on"
         Option "XkbLayout" "${XKB_LAYOUT}"
+${XKB_VARIANT_LINE}
 EndSection
 XKB_EOF
 fi
